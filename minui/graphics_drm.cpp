@@ -182,7 +182,7 @@ static int find_plane_prop_id(uint32_t obj_id, const char *prop_name,
 
   for (i = 0; i < NUM_PLANES; ++i) {
     obj = &plane_res[i];
-    if (!obj || obj->plane->plane_id != obj_id)
+    if (!obj || !obj->plane || obj->plane->plane_id != obj_id)
       continue;
     prop_count = (int)obj->props->count_props;
     for (j = 0; j < prop_count; ++j)
@@ -555,8 +555,19 @@ void MinuiBackendDrm::Blank(bool blank) {
 int MinuiBackendDrm::Initdisplay(DrmConnector index) {
   /* Get possible plane_ids */
   drmModePlaneRes* plane_options = drmModeGetPlaneResources(drm_fd);
-  if (!plane_options || !plane_options->planes || (plane_options->count_planes < number_of_lms))
+  if (!plane_options || !plane_options->planes || plane_options->count_planes < 1)
     return -1;
+
+  uint32_t crtc_bit = 0;
+  if (drmModeRes* res = drmModeGetResources(drm_fd)) {
+    for (int i = 0; i < res->count_crtcs; ++i) {
+      if (res->crtcs[i] == drm[index].monitor_crtc->crtc_id) {
+        crtc_bit = 1u << i;
+        break;
+      }
+    }
+    drmModeFreeResources(res);
+  }
 
   /* Set crtc resources */
   crtc_res.props =
@@ -587,6 +598,7 @@ int MinuiBackendDrm::Initdisplay(DrmConnector index) {
                                               DRM_MODE_OBJECT_CONNECTOR);
   if (!conn_res.props) return -1;
 
+  bool has_sde_mode_props = false;
   conn_res.props_info = static_cast<drmModePropertyRes**>(
       calloc(conn_res.props->count_props, sizeof(conn_res.props_info)));
   if (!conn_res.props_info)
@@ -599,15 +611,21 @@ int MinuiBackendDrm::Initdisplay(DrmConnector index) {
        * number of layer mixers needed from the topology name.
        */
       if (!strcmp(conn_res.props_info[j]->name, "mode_properties")) {
+        has_sde_mode_props = true;
         number_of_lms = get_topology_lm_number(drm_fd, conn_res.props->prop_values[j]);
         printf("number of lms in topology %d\n", number_of_lms);
       }
     }
   }
+  if (!has_sde_mode_props) {
+    /* Mainline DRM KMS drivers do not expose downstream QTI SDE topology blobs. */
+    number_of_lms = 1;
+  }
 
   printf("plane count:%d\n",plane_options->count_planes);
   struct Plane *plane_all_res;
   uint32_t counter = 0;
+  int fallback_primary_idx = -1;
   plane_all_res = static_cast<struct Plane *>(
      calloc(plane_options->count_planes, sizeof(struct Plane)));
   /* Set plane resources */
@@ -616,7 +634,7 @@ int MinuiBackendDrm::Initdisplay(DrmConnector index) {
     if (!plane_all_res[i].plane)return -1;
   }
 
-  for (uint32_t i = plane_options->count_planes - 1; i >= 0; i--) {
+  for (int i = static_cast<int>(plane_options->count_planes) - 1; i >= 0; i--) {
     struct Plane* obj = &plane_all_res[i];
     unsigned int j;
     obj->props = drmModeObjectGetProperties(drm_fd, obj->plane->plane_id, DRM_MODE_OBJECT_PLANE);
@@ -629,17 +647,38 @@ int MinuiBackendDrm::Initdisplay(DrmConnector index) {
 
       if (!strcmp(obj->props_info[j]->name, "capabilities")) {
         if(is_primary_plane(drm_fd, obj->props->prop_values[j])) {
-          plane_res[counter] = plane_all_res[i];
-          counter++;
+          if (counter < NUM_PLANES) {
+            plane_res[counter] = plane_all_res[i];
+            counter++;
+          }
+        }
+      } else if (!strcmp(obj->props_info[j]->name, "type") &&
+                 obj->props->prop_values[j] == DRM_PLANE_TYPE_PRIMARY &&
+                 (!crtc_bit || (obj->plane->possible_crtcs & crtc_bit))) {
+        fallback_primary_idx = i;
       }
-     }
-   }
-   if (counter == number_of_lms)
-     break;
+    }
+    if (counter == number_of_lms)
+      break;
+  }
+
+  /* Fall back to standard DRM primary plane when SDE "capabilities" is absent. */
+  if (counter == 0 && fallback_primary_idx >= 0) {
+    plane_res[0] = plane_all_res[fallback_primary_idx];
+    counter = 1;
+    number_of_lms = 1;
   }
 
   drmModeFreePlaneResources(plane_options);
   plane_options = NULL;
+
+  if (counter == 0) {
+    printf("Failed to find primary plane\n");
+    return -1;
+  }
+  if (number_of_lms > counter) {
+    number_of_lms = counter;
+  }
 
   /* Setup spr blob id if enabled */
   if (spr_enabled) {
@@ -840,22 +879,36 @@ bool MinuiBackendDrm::FindAndSetMonitor(int fd, drmModeRes* resources) {
 }
 
 void MinuiBackendDrm::DisableNonMainCrtcs(int fd, drmModeRes* resources, drmModeCrtc* main_crtc) {
+  if (!drm[DRM_SEC].monitor_crtc) {
+    return;
+  }
+
   uint32_t prop_id;
   int ret = 0;
   drmModeAtomicReqPtr atomic_req = drmModeAtomicAlloc();
 
   for (int i = 0; i < resources->count_connectors; i++) {
     drmModeConnector* connector = drmModeGetConnector(fd, resources->connectors[i]);
+    if (!connector) continue;
     drmModeCrtc* crtc = find_crtc_for_connector(fd, resources, connector);
-    if (crtc->crtc_id != main_crtc->crtc_id) {
+    drmModeFreeConnector(connector);
+    if (!crtc) continue;
+    if (crtc->crtc_id != main_crtc->crtc_id &&
+        crtc->crtc_id == drm[DRM_SEC].monitor_crtc->crtc_id) {
       // Switching to atomic commit. Given only crtc, we can only set ACTIVE = 0
       // to disable any Nonmain CRTCs
       find_prop_id(&crtc_res, crtc, Crtc, crtc->crtc_id, "ACTIVE", prop_id, DRM_SEC);
-      if (prop_id == 0)
+      if (prop_id == 0) {
+        drmModeFreeCrtc(crtc);
+        drmModeAtomicFree(atomic_req);
         return;
+      }
 
-      if (drmModeAtomicAddProperty(atomic_req, drm[DRM_SEC].monitor_crtc->crtc_id, prop_id, 0) < 0)
+      if (drmModeAtomicAddProperty(atomic_req, drm[DRM_SEC].monitor_crtc->crtc_id, prop_id, 0) < 0) {
+        drmModeFreeCrtc(crtc);
+        drmModeAtomicFree(atomic_req);
         return;
+      }
     }
     drmModeFreeCrtc(crtc);
   }
